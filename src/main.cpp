@@ -217,7 +217,6 @@ public:
         float sx = win.width / std::max(1.f, m_sprite->getContentWidth());
         float sy = win.height / std::max(1.f, m_sprite->getContentHeight());
         m_sprite->setScale(std::max(sx, sy));
-cat << 'EOF' >> "$HOME/CustomLevelBG/src/main.cpp"
         m_sprite->setPosition(win / 2.f);
         m_sprite->setOpacity(std::clamp<int>(Mod::get()->getSettingValue<int64_t>("opacity"), 20, 255));
         this->addChild(m_sprite);
@@ -397,8 +396,8 @@ public:
 };
 
 class $modify(BGPlayLayer, PlayLayer) {
-    bool init(GJGameLevel* level, bool useReplay, bool dontCreateObjects) {
-        if (!PlayLayer::init(level, useReplay, dontCreateObjects)) return false;
+    bool init(GJGameLevel* level, bool useReplay) {
+        if (!PlayLayer::init(level, useReplay)) return false;
         applyCustomBGToPlayLayer(this);
         return true;
     }
