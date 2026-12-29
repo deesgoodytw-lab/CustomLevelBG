@@ -1,0 +1,18 @@
+{
+"geode": "6.2.0",
+"gd": {
+"android": "2.2091"
+},
+"id": "custom.level-bg",
+"name": "Custom Level Background",
+"version": "v1.0.0",
+"developer": "Custom",
+"description": "Replaces level backgrounds, ground, and BG effects with custom images, GIFs, or MP4 videos.",
+"settings": {
+"enabled": { "type": "bool", "name": "Enable Custom BG", "default": true },
+"hide-ground": { "type": "bool", "name": "Hide Ground & BG Effects", "default": true },
+"fps": { "type": "float", "name": "Playback FPS", "default": 24.0, "min": 1.0, "max": 60.0 },
+"opacity": { "type": "int", "name": "Opacity (0-255)", "default": 255, "min": 20, "max": 255 },
+"media-file": { "type": "string", "name": "Media File", "default": "" }
+}
+}
