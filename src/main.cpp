@@ -1,6 +1,7 @@
 #include <Geode/Geode.hpp>
 #include <Geode/binding/PlayLayer.hpp>
 #include <Geode/binding/PauseLayer.hpp>
+#include <Geode/binding/FMODAudioEngine.hpp>
 #include <Geode/binding/ButtonSprite.hpp>
 #include <Geode/binding/CCMenuItemToggler.hpp>
 #include <Geode/modify/PlayLayer.hpp>
@@ -41,14 +42,77 @@ protected:
     int m_vidW = 0, m_vidH = 0, m_stride = 0, m_sliceH = 0, m_colorFmt = 0;
     std::vector<uint8_t> m_rgbaBuf;
 
+    // FMOD Audio state (single channel so audio never overlaps!)
+    FMOD::Sound* m_sound = nullptr;
+    FMOD::Channel* m_channel = nullptr;
+
 public:
     ~CustomBGNode() override {
+        stopAudio();
         for (auto* t : m_textures) if (t) t->release();
         if (m_liveTex) m_liveTex->release();
         if (m_codec) { AMediaCodec_stop(m_codec); AMediaCodec_delete(m_codec); }
         if (m_fmt) AMediaFormat_delete(m_fmt);
         if (m_ex) AMediaExtractor_delete(m_ex);
         if (m_fd >= 0) close(m_fd);
+    }
+
+    void stopAudio() {
+        if (m_channel) {
+            m_channel->stop();
+            m_channel = nullptr;
+        }
+        if (m_sound) {
+            m_sound->release();
+            m_sound = nullptr;
+        }
+    }
+
+    void startOrRestartAudio(const std::string& pathStr) {
+        if (m_channel) {
+            m_channel->stop();
+            m_channel = nullptr;
+        }
+        auto* engine = FMODAudioEngine::sharedEngine();
+        if (!engine || !engine->m_system || pathStr.empty()) return;
+
+        if (!m_sound) {
+            if (engine->m_system->createStream(pathStr.c_str(), FMOD_LOOP_NORMAL | FMOD_2D, nullptr, &m_sound) != FMOD_OK) {
+                m_sound = nullptr;
+                return;
+            }
+        }
+        if (m_sound) {
+            engine->m_system->playSound(m_sound, nullptr, false, &m_channel);
+            if (m_channel) {
+                m_channel->setPosition(0, FMOD_TIMEUNIT_MS);
+                m_channel->setVolume(1.0f);
+            }
+        }
+    }
+
+    void restartMedia() {
+        m_timer = 0.f;
+        m_idx = 0;
+        if (m_isVideoStream && m_ex && m_codec) {
+            AMediaExtractor_seekTo(m_ex, 0, AMEDIAEXTRACTOR_SEEK_CLOSEST_SYNC);
+            AMediaCodec_flush(m_codec);
+            stepNextVideoFrame();
+        } else if (!m_textures.empty() && m_sprite) {
+            auto* tex = m_textures[0];
+            m_sprite->setTexture(tex);
+            m_sprite->setTextureRect({0.f, 0.f, tex->getContentSize().width, tex->getContentSize().height});
+        }
+        if (m_sound) {
+            if (m_channel) {
+                m_channel->stop();
+                m_channel = nullptr;
+            }
+            if (auto* engine = FMODAudioEngine::sharedEngine(); engine && engine->m_system) {
+                engine->m_system->playSound(m_sound, nullptr, false, &m_channel);
+                if (m_channel) m_channel->setPosition(0, FMOD_TIMEUNIT_MS);
+            }
+        }
     }
 
     static CustomBGNode* create(const std::string& pathStr) {
@@ -60,7 +124,6 @@ public:
         CC_SAFE_DELETE(ret);
         return nullptr;
     }
-
     bool openVideoStream(const fs::path& vidPath) {
         m_fd = open(vidPath.string().c_str(), O_RDONLY);
         if (m_fd < 0) return false;
@@ -91,6 +154,7 @@ public:
         m_isVideoStream = true;
         return stepNextVideoFrame();
     }
+
     bool stepNextVideoFrame() {
         if (!m_codec || !m_ex) return false;
         const int targetW = 320;
@@ -182,6 +246,7 @@ public:
         if (ext == ".mp4" || ext == ".mov" || ext == ".mkv" || ext == ".webm") {
             if (!openVideoStream(filePath) || !m_liveTex) return false;
             m_sprite = CCSprite::createWithTexture(m_liveTex);
+            startOrRestartAudio(filePath.string());
         } else if (ext == ".gif") {
             auto bytesRes = file::readBinary(asp::fs::Path(filePath.string()));
             if (bytesRes.isOk()) {
@@ -216,9 +281,9 @@ public:
 
         if (!m_sprite) return false;
         auto win = CCDirector::sharedDirector()->getWinSize();
-        float sx = win.width / std::max(1.f, m_sprite->getContentWidth());
-        float sy = win.height / std::max(1.f, m_sprite->getContentHeight());
-        m_sprite->setScale(std::max(sx, sy));
+        m_sprite->setAnchorPoint({0.5f, 0.5f});
+        m_sprite->setScaleX(win.width / std::max(1.f, m_sprite->getContentWidth()));
+        m_sprite->setScaleY(win.height / std::max(1.f, m_sprite->getContentHeight()));
         m_sprite->setPosition(win / 2.f);
         m_sprite->setOpacity(std::clamp<int>(Mod::get()->getSettingValue<int64_t>("opacity"), 20, 255));
         this->addChild(m_sprite);
@@ -228,6 +293,11 @@ public:
 
     void update(float dt) override {
         if (!m_sprite) return;
+        auto win = CCDirector::sharedDirector()->getWinSize();
+        m_sprite->setAnchorPoint({0.5f, 0.5f});
+        m_sprite->setScaleX(win.width / std::max(1.f, m_sprite->getContentWidth()));
+        m_sprite->setScaleY(win.height / std::max(1.f, m_sprite->getContentHeight()));
+        m_sprite->setPosition(win / 2.f);
         m_sprite->setOpacity(std::clamp<int>(Mod::get()->getSettingValue<int64_t>("opacity"), 20, 255));
 
         float frameDur = 1.f / std::max(1.f, static_cast<float>(Mod::get()->getSettingValue<double>("fps")));
@@ -411,6 +481,12 @@ class $modify(BGPlayLayer, PlayLayer) {
         if (!PlayLayer::init(level, useReplay)) return false;
         applyCustomBGToPlayLayer(this);
         return true;
+    }
+    void resetLevel() {
+        PlayLayer::resetLevel();
+        if (auto* bgNode = typeinfo_cast<CustomBGNode*>(this->getChildByID("custom-level-bg-node"))) {
+            bgNode->restartMedia();
+        }
     }
     void updateVisibility(float dt) {
         PlayLayer::updateVisibility(dt);
