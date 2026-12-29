@@ -94,6 +94,7 @@ public:
     void restartMedia() {
         m_timer = 0.f;
         m_idx = 0;
+        m_lastPtsUs = -1;
         if (m_isVideoStream && m_ex && m_codec) {
             AMediaExtractor_seekTo(m_ex, 0, AMEDIAEXTRACTOR_SEEK_CLOSEST_SYNC);
             AMediaCodec_flush(m_codec);
@@ -155,11 +156,13 @@ public:
         return stepNextVideoFrame();
     }
 
-    bool stepNextVideoFrame() {
+    int64_t m_lastPtsUs = -1;
+
+    bool stepNextVideoFrame(int64_t targetPtsUs = -1) {
         if (!m_codec || !m_ex) return false;
         const int targetW = 320;
 
-        for (int attempt = 0; attempt < 40; ++attempt) {
+        for (int attempt = 0; attempt < 60; ++attempt) {
             ssize_t inIdx = AMediaCodec_dequeueInputBuffer(m_codec, 1000);
             if (inIdx >= 0) {
                 size_t bSize = 0;
@@ -187,7 +190,9 @@ public:
                 AMediaFormat_delete(ofmt);
             } else if (outIdx >= 0) {
                 bool gotFrame = false;
-                if (info.size > 0 && m_vidW > 0 && m_vidH > 0) {
+                bool behindAudio = (targetPtsUs >= 0 && info.presentationTimeUs + 35000 < targetPtsUs);
+                if (info.size > 0 && m_vidW > 0 && m_vidH > 0 && !behindAudio) {
+                    m_lastPtsUs = info.presentationTimeUs;
                     size_t outSize = 0;
                     uint8_t* data = AMediaCodec_getOutputBuffer(m_codec, outIdx, &outSize);
                     if (data) {
@@ -281,9 +286,10 @@ public:
 
         if (!m_sprite) return false;
         auto win = CCDirector::sharedDirector()->getWinSize();
+        float sx = win.width / std::max(1.f, m_sprite->getContentWidth());
+        float sy = win.height / std::max(1.f, m_sprite->getContentHeight());
         m_sprite->setAnchorPoint({0.5f, 0.5f});
-        m_sprite->setScaleX(win.width / std::max(1.f, m_sprite->getContentWidth()));
-        m_sprite->setScaleY(win.height / std::max(1.f, m_sprite->getContentHeight()));
+        m_sprite->setScale(std::min(sx, sy));
         m_sprite->setPosition(win / 2.f);
         m_sprite->setOpacity(std::clamp<int>(Mod::get()->getSettingValue<int64_t>("opacity"), 20, 255));
         this->addChild(m_sprite);
@@ -294,9 +300,10 @@ public:
     void update(float dt) override {
         if (!m_sprite) return;
         auto win = CCDirector::sharedDirector()->getWinSize();
+        float sx = win.width / std::max(1.f, m_sprite->getContentWidth());
+        float sy = win.height / std::max(1.f, m_sprite->getContentHeight());
         m_sprite->setAnchorPoint({0.5f, 0.5f});
-        m_sprite->setScaleX(win.width / std::max(1.f, m_sprite->getContentWidth()));
-        m_sprite->setScaleY(win.height / std::max(1.f, m_sprite->getContentHeight()));
+        m_sprite->setScale(std::min(sx, sy));
         m_sprite->setPosition(win / 2.f);
         m_sprite->setOpacity(std::clamp<int>(Mod::get()->getSettingValue<int64_t>("opacity"), 20, 255));
 
@@ -304,9 +311,20 @@ public:
         m_timer += dt;
 
         if (m_isVideoStream) {
-            if (m_timer >= frameDur) {
+            unsigned int posMs = 0;
+            if (m_channel && m_channel->getPosition(&posMs, FMOD_TIMEUNIT_MS) == FMOD_OK) {
+                int64_t audioUs = static_cast<int64_t>(posMs) * 1000;
+                if (audioUs < m_lastPtsUs - 200000) {
+                    AMediaExtractor_seekTo(m_ex, 0, AMEDIAEXTRACTOR_SEEK_CLOSEST_SYNC);
+                    AMediaCodec_flush(m_codec);
+                    m_lastPtsUs = -1;
+                }
+                if (audioUs >= m_lastPtsUs) {
+                    stepNextVideoFrame(audioUs);
+                }
+            } else if (m_timer >= frameDur) {
                 m_timer = std::fmod(m_timer, frameDur);
-                stepNextVideoFrame();
+                stepNextVideoFrame(-1);
             }
             return;
         }
