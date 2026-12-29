@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <algorithm>
 #include <vector>
+#include <cmath>
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
@@ -27,13 +28,27 @@ namespace fs = std::filesystem;
 class CustomBGNode : public CCNode {
 protected:
     CCSprite* m_sprite = nullptr;
+    CCTexture2D* m_liveTex = nullptr;
     std::vector<CCTexture2D*> m_textures;
     float m_timer = 0.f;
     size_t m_idx = 0;
 
+    bool m_isVideoStream = false;
+    int m_fd = -1;
+    AMediaExtractor* m_ex = nullptr;
+    AMediaCodec* m_codec = nullptr;
+    AMediaFormat* m_fmt = nullptr;
+    int m_vidW = 0, m_vidH = 0, m_stride = 0, m_sliceH = 0, m_colorFmt = 0;
+    std::vector<uint8_t> m_rgbaBuf;
+
 public:
     ~CustomBGNode() override {
         for (auto* t : m_textures) if (t) t->release();
+        if (m_liveTex) m_liveTex->release();
+        if (m_codec) { AMediaCodec_stop(m_codec); AMediaCodec_delete(m_codec); }
+        if (m_fmt) AMediaFormat_delete(m_fmt);
+        if (m_ex) AMediaExtractor_delete(m_ex);
+        if (m_fd >= 0) close(m_fd);
     }
 
     static CustomBGNode* create(const std::string& pathStr) {
@@ -46,140 +61,127 @@ public:
         return nullptr;
     }
 
-    void decodeVideoFrames(const fs::path& vidPath) {
-        int fd = open(vidPath.string().c_str(), O_RDONLY);
-        if (fd < 0) return;
-        auto size = lseek(fd, 0, SEEK_END);
-        lseek(fd, 0, SEEK_SET);
+    bool openVideoStream(const fs::path& vidPath) {
+        m_fd = open(vidPath.string().c_str(), O_RDONLY);
+        if (m_fd < 0) return false;
+        auto size = lseek(m_fd, 0, SEEK_END);
+        lseek(m_fd, 0, SEEK_SET);
 
-        AMediaExtractor* ex = AMediaExtractor_new();
-        if (AMediaExtractor_setDataSourceFd(ex, fd, 0, size) != AMEDIA_OK) {
-            AMediaExtractor_delete(ex);
-            close(fd);
-            return;
-        }
+        m_ex = AMediaExtractor_new();
+        if (AMediaExtractor_setDataSourceFd(m_ex, m_fd, 0, size) != AMEDIA_OK) return false;
 
-        int numTracks = AMediaExtractor_getTrackCount(ex);
-        AMediaFormat* fmt = nullptr;
+        int numTracks = AMediaExtractor_getTrackCount(m_ex);
         const char* mime = nullptr;
         int trackIdx = -1;
         for (int i = 0; i < numTracks; ++i) {
-            AMediaFormat* f = AMediaExtractor_getTrackFormat(ex, i);
+            AMediaFormat* f = AMediaExtractor_getTrackFormat(m_ex, i);
             const char* m = nullptr;
             if (AMediaFormat_getString(f, AMEDIAFORMAT_KEY_MIME, &m) && strncmp(m, "video/", 6) == 0) {
-                fmt = f; mime = m; trackIdx = i; break;
+                m_fmt = f; mime = m; trackIdx = i; break;
             }
             AMediaFormat_delete(f);
         }
-        if (trackIdx < 0 || !fmt) {
-            AMediaExtractor_delete(ex);
-            close(fd);
-            return;
-        }
+        if (trackIdx < 0 || !m_fmt) return false;
 
-        AMediaExtractor_selectTrack(ex, trackIdx);
-        AMediaCodec* codec = AMediaCodec_createDecoderByType(mime);
-        AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_COLOR_FORMAT, 21);
-        AMediaCodec_configure(codec, fmt, nullptr, nullptr, 0);
-        AMediaCodec_start(codec);
-
-        bool inEOF = false, outEOF = false;
-        float fps = std::max(1.f, static_cast<float>(Mod::get()->getSettingValue<double>("fps")));
-        int64_t stepUs = static_cast<int64_t>(1000000.0 / fps);
-        int64_t nextUs = 0;
-        int vidW = 0, vidH = 0, stride = 0, sliceH = 0, colorFmt = 0;
+        AMediaExtractor_selectTrack(m_ex, trackIdx);
+        m_codec = AMediaCodec_createDecoderByType(mime);
+        AMediaFormat_setInt32(m_fmt, AMEDIAFORMAT_KEY_COLOR_FORMAT, 21);
+        AMediaCodec_configure(m_codec, m_fmt, nullptr, nullptr, 0);
+        AMediaCodec_start(m_codec);
+        m_isVideoStream = true;
+        return stepNextVideoFrame();
+    }
+    bool stepNextVideoFrame() {
+        if (!m_codec || !m_ex) return false;
         const int targetW = 320;
 
-        while (!outEOF && m_textures.size() < 240) {
-            if (!inEOF) {
-                ssize_t inIdx = AMediaCodec_dequeueInputBuffer(codec, 5000);
-                if (inIdx >= 0) {
-                    size_t bSize = 0;
-                    uint8_t* buf = AMediaCodec_getInputBuffer(codec, inIdx, &bSize);
-                    ssize_t sSize = AMediaExtractor_readSampleData(ex, buf, bSize);
-                    if (sSize < 0) {
-                        AMediaCodec_queueInputBuffer(codec, inIdx, 0, 0, 0, AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM);
-                        inEOF = true;
-                    } else {
-                        AMediaCodec_queueInputBuffer(codec, inIdx, 0, sSize, AMediaExtractor_getSampleTime(ex), 0);
-                        AMediaExtractor_advance(ex);
-                    }
+        for (int attempt = 0; attempt < 40; ++attempt) {
+            ssize_t inIdx = AMediaCodec_dequeueInputBuffer(m_codec, 1000);
+            if (inIdx >= 0) {
+                size_t bSize = 0;
+                uint8_t* buf = AMediaCodec_getInputBuffer(m_codec, inIdx, &bSize);
+                ssize_t sSize = AMediaExtractor_readSampleData(m_ex, buf, bSize);
+                if (sSize < 0) {
+                    AMediaExtractor_seekTo(m_ex, 0, AMEDIAEXTRACTOR_SEEK_CLOSEST_SYNC);
+                    AMediaCodec_flush(m_codec);
+                    AMediaCodec_queueInputBuffer(m_codec, inIdx, 0, 0, 0, 0);
+                } else {
+                    AMediaCodec_queueInputBuffer(m_codec, inIdx, 0, sSize, AMediaExtractor_getSampleTime(m_ex), 0);
+                    AMediaExtractor_advance(m_ex);
                 }
             }
 
             AMediaCodecBufferInfo info;
-            ssize_t outIdx = AMediaCodec_dequeueOutputBuffer(codec, &info, 5000);
+            ssize_t outIdx = AMediaCodec_dequeueOutputBuffer(m_codec, &info, 2000);
             if (outIdx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
-                auto* ofmt = AMediaCodec_getOutputFormat(codec);
-                AMediaFormat_getInt32(ofmt, AMEDIAFORMAT_KEY_WIDTH, &vidW);
-                AMediaFormat_getInt32(ofmt, AMEDIAFORMAT_KEY_HEIGHT, &vidH);
-                if (!AMediaFormat_getInt32(ofmt, AMEDIAFORMAT_KEY_STRIDE, &stride)) stride = vidW;
-                if (!AMediaFormat_getInt32(ofmt, "slice-height", &sliceH)) sliceH = vidH;
-                AMediaFormat_getInt32(ofmt, AMEDIAFORMAT_KEY_COLOR_FORMAT, &colorFmt);
+                auto* ofmt = AMediaCodec_getOutputFormat(m_codec);
+                AMediaFormat_getInt32(ofmt, AMEDIAFORMAT_KEY_WIDTH, &m_vidW);
+                AMediaFormat_getInt32(ofmt, AMEDIAFORMAT_KEY_HEIGHT, &m_vidH);
+                if (!AMediaFormat_getInt32(ofmt, AMEDIAFORMAT_KEY_STRIDE, &m_stride)) m_stride = m_vidW;
+                if (!AMediaFormat_getInt32(ofmt, "slice-height", &m_sliceH)) m_sliceH = m_vidH;
+                AMediaFormat_getInt32(ofmt, AMEDIAFORMAT_KEY_COLOR_FORMAT, &m_colorFmt);
                 AMediaFormat_delete(ofmt);
             } else if (outIdx >= 0) {
-                if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) outEOF = true;
-                if (info.size > 0 && vidW > 0 && vidH > 0 && info.presentationTimeUs >= nextUs) {
+                bool gotFrame = false;
+                if (info.size > 0 && m_vidW > 0 && m_vidH > 0) {
                     size_t outSize = 0;
-                    uint8_t* data = AMediaCodec_getOutputBuffer(codec, outIdx, &outSize);
+                    uint8_t* data = AMediaCodec_getOutputBuffer(m_codec, outIdx, &outSize);
                     if (data) {
-                        int targetH = std::max(1, (vidH * targetW) / vidW);
-                        std::vector<uint8_t> rgba(targetW * targetH * 4);
+                        int targetH = std::max(1, (m_vidH * targetW) / m_vidW);
+                        m_rgbaBuf.resize(targetW * targetH * 4);
                         const uint8_t* yPlane = data + info.offset;
-                        const uint8_t* uvPlane = yPlane + (stride * sliceH);
-                        bool isPlanar = (colorFmt == 19);
+                        const uint8_t* uvPlane = yPlane + (m_stride * m_sliceH);
+                        bool isPlanar = (m_colorFmt == 19);
                         const uint8_t* uPlane = uvPlane;
-                        const uint8_t* vPlane = uvPlane + ((stride / 2) * (sliceH / 2));
+                        const uint8_t* vPlane = uvPlane + ((m_stride / 2) * (m_sliceH / 2));
 
                         for (int gy = 0; gy < targetH; ++gy) {
-                            int sy = (gy * vidH) / targetH;
+                            int sy = (gy * m_vidH) / targetH;
                             for (int gx = 0; gx < targetW; ++gx) {
-                                int sx = (gx * vidW) / targetW;
-                                int Y = yPlane[sy * stride + sx];
+                                int sx = (gx * m_vidW) / targetW;
+                                int Y = yPlane[sy * m_stride + sx];
                                 int U = 128, V = 128;
                                 if (isPlanar) {
-                                    U = uPlane[(sy / 2) * (stride / 2) + (sx / 2)];
-                                    V = vPlane[(sy / 2) * (stride / 2) + (sx / 2)];
+                                    U = uPlane[(sy / 2) * (m_stride / 2) + (sx / 2)];
+                                    V = vPlane[(sy / 2) * (m_stride / 2) + (sx / 2)];
                                 } else {
-                                    size_t uvIdx = (sy / 2) * stride + (sx & ~1);
+                                    size_t uvIdx = (sy / 2) * m_stride + (sx & ~1);
                                     U = uvPlane[uvIdx];
                                     V = uvPlane[uvIdx + 1];
                                 }
                                 int c = Y - 16, d = U - 128, e = V - 128;
                                 size_t di = (gy * targetW + gx) * 4;
-                                rgba[di]     = std::clamp((298 * c + 409 * e + 128) >> 8, 0, 255);
-                                rgba[di + 1] = std::clamp((298 * c - 100 * d - 208 * e + 128) >> 8, 0, 255);
-                                rgba[di + 2] = std::clamp((298 * c + 516 * d + 128) >> 8, 0, 255);
-                                rgba[di + 3] = 255;
+                                m_rgbaBuf[di]     = std::clamp((298 * c + 409 * e + 128) >> 8, 0, 255);
+                                m_rgbaBuf[di + 1] = std::clamp((298 * c - 100 * d - 208 * e + 128) >> 8, 0, 255);
+                                m_rgbaBuf[di + 2] = std::clamp((298 * c + 516 * d + 128) >> 8, 0, 255);
+                                m_rgbaBuf[di + 3] = 255;
                             }
                         }
-                        auto* tex = new CCTexture2D();
-                        if (tex->initWithData(rgba.data(), kCCTexture2DPixelFormat_RGBA8888, targetW, targetH, CCSize(targetW, targetH))) {
-                            m_textures.push_back(tex);
-                        } else {
-                            tex->release();
+
+                        if (m_liveTex) m_liveTex->release();
+                        m_liveTex = new CCTexture2D();
+                        m_liveTex->initWithData(m_rgbaBuf.data(), kCCTexture2DPixelFormat_RGBA8888, targetW, targetH, CCSize(targetW, targetH));
+                        if (m_sprite) {
+                            m_sprite->setTexture(m_liveTex);
+                            m_sprite->setTextureRect({0.f, 0.f, float(targetW), float(targetH)});
                         }
-                        nextUs += stepUs;
+                        gotFrame = true;
                     }
                 }
-                AMediaCodec_releaseOutputBuffer(codec, outIdx, false);
+                AMediaCodec_releaseOutputBuffer(m_codec, outIdx, false);
+                if (gotFrame) return true;
             }
         }
-
-        AMediaCodec_stop(codec);
-        AMediaCodec_delete(codec);
-        AMediaFormat_delete(fmt);
-        AMediaExtractor_delete(ex);
-        close(fd);
+        return false;
     }
-
     bool initWithFile(const fs::path& filePath) {
         if (!CCNode::init() || filePath.empty() || !fs::exists(filePath)) return false;
         auto ext = filePath.extension().string();
         std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
 
         if (ext == ".mp4" || ext == ".mov" || ext == ".mkv" || ext == ".webm") {
-            decodeVideoFrames(filePath);
+            if (!openVideoStream(filePath) || !m_liveTex) return false;
+            m_sprite = CCSprite::createWithTexture(m_liveTex);
         } else if (ext == ".gif") {
             auto bytesRes = file::readBinary(asp::fs::Path(filePath.string()));
             if (bytesRes.isOk()) {
@@ -189,8 +191,7 @@ public:
                 uint8_t* data = stbi_load_gif_from_memory(buf.data(), static_cast<int>(buf.size()), &delays, &w, &h, &frames, &comp, 4);
                 if (data && frames > 0) {
                     size_t fBytes = static_cast<size_t>(w) * h * 4;
-                    int limit = std::min(frames, 240);
-                    for (int i = 0; i < limit; ++i) {
+                    for (int i = 0; i < frames; ++i) {
                         auto* tex = new CCTexture2D();
                         if (tex->initWithData(data + i * fBytes, kCCTexture2DPixelFormat_RGBA8888, w, h, CCSize(w, h))) m_textures.push_back(tex);
                         else tex->release();
@@ -199,6 +200,8 @@ public:
                 if (data) stbi_image_free(data);
                 if (delays) free(delays);
             }
+            if (m_textures.empty()) return false;
+            m_sprite = CCSprite::createWithTexture(m_textures[0]);
         } else {
             int w = 0, h = 0, comp = 0;
             if (uint8_t* px = stbi_load(filePath.string().c_str(), &w, &h, &comp, 4)) {
@@ -207,12 +210,11 @@ public:
                 else tex->release();
                 stbi_image_free(px);
             }
+            if (m_textures.empty()) return false;
+            m_sprite = CCSprite::createWithTexture(m_textures[0]);
         }
 
-        if (m_textures.empty()) return false;
-        m_sprite = CCSprite::createWithTexture(m_textures[0]);
         if (!m_sprite) return false;
-
         auto win = CCDirector::sharedDirector()->getWinSize();
         float sx = win.width / std::max(1.f, m_sprite->getContentWidth());
         float sy = win.height / std::max(1.f, m_sprite->getContentHeight());
@@ -227,10 +229,19 @@ public:
     void update(float dt) override {
         if (!m_sprite) return;
         m_sprite->setOpacity(std::clamp<int>(Mod::get()->getSettingValue<int64_t>("opacity"), 20, 255));
-        if (m_textures.size() <= 1) return;
 
         float frameDur = 1.f / std::max(1.f, static_cast<float>(Mod::get()->getSettingValue<double>("fps")));
         m_timer += dt;
+
+        if (m_isVideoStream) {
+            if (m_timer >= frameDur) {
+                m_timer = std::fmod(m_timer, frameDur);
+                stepNextVideoFrame();
+            }
+            return;
+        }
+
+        if (m_textures.size() <= 1) return;
         while (m_timer >= frameDur) {
             m_timer -= frameDur;
             m_idx = (m_idx + 1) % m_textures.size();
