@@ -1,6 +1,7 @@
 #include <Geode/Geode.hpp>
 #include <Geode/binding/PlayLayer.hpp>
 #include <Geode/binding/PauseLayer.hpp>
+#include <Geode/binding/GameObject.hpp>
 #include <Geode/binding/FMODAudioEngine.hpp>
 #include <Geode/binding/ButtonSprite.hpp>
 #include <Geode/binding/CCMenuItemToggler.hpp>
@@ -39,10 +40,10 @@ protected:
     AMediaExtractor* m_ex = nullptr;
     AMediaCodec* m_codec = nullptr;
     AMediaFormat* m_fmt = nullptr;
-    int m_vidW = 0, m_vidH = 0, m_stride = 0, m_sliceH = 0, m_colorFmt = 0;
+    int m_vidW = 0, m_vidH = 0, m_stride = 0, m_sliceH = 0, m_colorFmt = 0, m_rotDeg = 0;
+    int64_t m_lastPtsUs = -1;
     std::vector<uint8_t> m_rgbaBuf;
 
-    // FMOD Audio state (single channel so audio never overlaps!)
     FMOD::Sound* m_sound = nullptr;
     FMOD::Channel* m_channel = nullptr;
 
@@ -57,22 +58,19 @@ public:
         if (m_fd >= 0) close(m_fd);
     }
 
-    void stopAudio() {
+    void setAudioPaused(bool paused) {
         if (m_channel) {
-            m_channel->stop();
-            m_channel = nullptr;
-        }
-        if (m_sound) {
-            m_sound->release();
-            m_sound = nullptr;
+            m_channel->setPaused(paused);
         }
     }
 
+    void stopAudio() {
+        if (m_channel) { m_channel->stop(); m_channel = nullptr; }
+        if (m_sound) { m_sound->release(); m_sound = nullptr; }
+    }
+
     void startOrRestartAudio(const std::string& pathStr) {
-        if (m_channel) {
-            m_channel->stop();
-            m_channel = nullptr;
-        }
+        if (m_channel) { m_channel->stop(); m_channel = nullptr; }
         auto* engine = FMODAudioEngine::sharedEngine();
         if (!engine || !engine->m_system || pathStr.empty()) return;
 
@@ -87,6 +85,9 @@ public:
             if (m_channel) {
                 m_channel->setPosition(0, FMOD_TIMEUNIT_MS);
                 m_channel->setVolume(1.0f);
+                if (auto* pl = PlayLayer::get(); pl && pl->m_isPaused) {
+                    m_channel->setPaused(true);
+                }
             }
         }
     }
@@ -98,20 +99,20 @@ public:
         if (m_isVideoStream && m_ex && m_codec) {
             AMediaExtractor_seekTo(m_ex, 0, AMEDIAEXTRACTOR_SEEK_CLOSEST_SYNC);
             AMediaCodec_flush(m_codec);
-            stepNextVideoFrame();
+            stepNextVideoFrame(-1);
         } else if (!m_textures.empty() && m_sprite) {
             auto* tex = m_textures[0];
             m_sprite->setTexture(tex);
             m_sprite->setTextureRect({0.f, 0.f, tex->getContentSize().width, tex->getContentSize().height});
         }
         if (m_sound) {
-            if (m_channel) {
-                m_channel->stop();
-                m_channel = nullptr;
-            }
+            if (m_channel) { m_channel->stop(); m_channel = nullptr; }
             if (auto* engine = FMODAudioEngine::sharedEngine(); engine && engine->m_system) {
                 engine->m_system->playSound(m_sound, nullptr, false, &m_channel);
-                if (m_channel) m_channel->setPosition(0, FMOD_TIMEUNIT_MS);
+                if (m_channel) {
+                    m_channel->setPosition(0, FMOD_TIMEUNIT_MS);
+                    if (auto* pl = PlayLayer::get(); pl && pl->m_isPaused) m_channel->setPaused(true);
+                }
             }
         }
     }
@@ -147,16 +148,18 @@ public:
         }
         if (trackIdx < 0 || !m_fmt) return false;
 
+        int32_t rotDeg = 0;
+        AMediaFormat_getInt32(m_fmt, "rotation-degrees", &rotDeg);
+        m_rotDeg = rotDeg;
+
         AMediaExtractor_selectTrack(m_ex, trackIdx);
         m_codec = AMediaCodec_createDecoderByType(mime);
         AMediaFormat_setInt32(m_fmt, AMEDIAFORMAT_KEY_COLOR_FORMAT, 21);
         AMediaCodec_configure(m_codec, m_fmt, nullptr, nullptr, 0);
         AMediaCodec_start(m_codec);
         m_isVideoStream = true;
-        return stepNextVideoFrame();
+        return stepNextVideoFrame(-1);
     }
-
-    int64_t m_lastPtsUs = -1;
 
     bool stepNextVideoFrame(int64_t targetPtsUs = -1) {
         if (!m_codec || !m_ex) return false;
@@ -184,8 +187,11 @@ public:
                 auto* ofmt = AMediaCodec_getOutputFormat(m_codec);
                 AMediaFormat_getInt32(ofmt, AMEDIAFORMAT_KEY_WIDTH, &m_vidW);
                 AMediaFormat_getInt32(ofmt, AMEDIAFORMAT_KEY_HEIGHT, &m_vidH);
-                if (!AMediaFormat_getInt32(ofmt, AMEDIAFORMAT_KEY_STRIDE, &m_stride)) m_stride = m_vidW;
-                if (!AMediaFormat_getInt32(ofmt, "slice-height", &m_sliceH)) m_sliceH = m_vidH;
+                int32_t cLeft = 0, cTop = 0, cRight = 0, cBottom = 0;
+                if (AMediaFormat_getInt32(ofmt, "crop-left", &cLeft) && AMediaFormat_getInt32(ofmt, "crop-right", &cRight)) m_vidW = cRight - cLeft + 1;
+                if (AMediaFormat_getInt32(ofmt, "crop-top", &cTop) && AMediaFormat_getInt32(ofmt, "crop-bottom", &cBottom)) m_vidH = cBottom - cTop + 1;
+                if (!AMediaFormat_getInt32(ofmt, AMEDIAFORMAT_KEY_STRIDE, &m_stride) || m_stride < m_vidW) m_stride = m_vidW;
+                if (!AMediaFormat_getInt32(ofmt, "slice-height", &m_sliceH) || m_sliceH < m_vidH) m_sliceH = m_vidH;
                 AMediaFormat_getInt32(ofmt, AMEDIAFORMAT_KEY_COLOR_FORMAT, &m_colorFmt);
                 AMediaFormat_delete(ofmt);
             } else if (outIdx >= 0) {
@@ -196,18 +202,335 @@ public:
                     size_t outSize = 0;
                     uint8_t* data = AMediaCodec_getOutputBuffer(m_codec, outIdx, &outSize);
                     if (data) {
-                        int targetH = std::max(1, (m_vidH * targetW) / m_vidW);
+                        bool swapWH = (m_rotDeg == 90 || m_rotDeg == 270);
+                        int dispW = swapWH ? m_vidH : m_vidW;
+                        int dispH = swapWH ? m_vidW : m_vidH;
+                        int targetH = std::max(1, (dispH * targetW) / std::max(1, dispW));
                         m_rgbaBuf.resize(targetW * targetH * 4);
+
                         const uint8_t* yPlane = data + info.offset;
                         const uint8_t* uvPlane = yPlane + (m_stride * m_sliceH);
-                        bool isPlanar = (m_colorFmt == 19);
+                        bool isPlanar = (m_colorFmt == 19 || m_colorFmt == 2135033992);
                         const uint8_t* uPlane = uvPlane;
                         const uint8_t* vPlane = uvPlane + ((m_stride / 2) * (m_sliceH / 2));
 
                         for (int gy = 0; gy < targetH; ++gy) {
-                            int sy = (gy * m_vidH) / targetH;
                             for (int gx = 0; gx < targetW; ++gx) {
-                                int sx = (gx * m_vidW) / targetW;
+                                int dx = (gx * dispW) / targetW;
+                                int dy = (gy * dispH) / targetH;
+                                int sx = dx, sy = dy;
+                                if (m_rotDeg == 90)       { sx = dy; sy = m_vidH - 1 - dx; }
+                                else if (m_rotDeg == 270) { sx = m_vidW - 1 - dy; sy = dx; }
+                                else if (m_rotDeg == 180) { sx = m_vidW - 1 - dx; sy = m_vidH - 1 - dy; }
+                                sx = std::clamp(sx, 0, m_vidW - 1);
+                                sy = std::clamp(sy, 0, m_vidH - 1);
+
+                                int Y = yPlane[sy * m_stride + sx];
+                                int U = 128, V = 128;
+                                if (isPlanar) {
+                                    U = uPlane[(sy / 2) * (m_stride / 2) + (sx / 2)];
+                                    V = vPlane[(sy / 2) * (m_stride / 2) + (sx / 2)];
+                                } else {
+                                    size_t uvIdx = (sy / 2) * m_stride + (sx & ~1);
+                                    U = uvPlane[uvIdx];
+                                    V = uvPlane[uvIdx + 1];
+                                }
+                                int c = Y - 16, d = U - 128, e = V - 128;
+                                size_t di = (gy * targetW + gx) * 4;
+                                m_rgbaBuf[di]     = std::clamp((298 * c + 409 * e + 128) >> 8, 0, 255);
+                                m_rgbaBuf[di + 1] = std::clamp((298 * c - 100 * d - 208 * e + 128) >> 8, 0, 255);
+                                m_rgbaBuf[di + 2] = std::clamp((298 * c + 516 * d + 128) >> 8, 0, 255);
+                                m_rgbaBuf[di + 3] = 255;
+                            }
+                        }
+
+                        if (m_liveTex) m_liveTex->release();
+                        m_liveTex = new CCTexture2D();
+                        m_liveTex->initWithData(m_rgbaBuf.data(), kCCTexture2DPixelFormat_RGBA8888, targetW, targetH, CCSize(targetW, targetH));
+                        if (m_sprite) {
+                            m_sprite->setTexture(m_liveTex);
+                            m_sprite->setTextureRect({0.f, 0.f, float(targetW), float(targetH)});
+                        }
+                        gotFrame = true;
+                    }
+                }
+                AMediaCodec_releaseOutputBuffer(m_codec, outIdx, false);
+                if (gotFrame) return true;
+            }
+        }
+        return false;
+    }
+
+    bool initWithFile(const fs::path& filePath) {
+        if (!CCNode::init() || filePath.empty() || !fs::exists(filePath)) return false;
+        auto ext = filePath.extension().string();
+        std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+
+        if (ext == ".mp4" || ext == ".mov" || ext == ".mkv" || ext == ".webm") {
+            if (!openVideoStream(filePath) || !m_liveTex) return false;
+            m_sprite = CCSprite::createWithTexture(m_liveTex);
+            startOrRestartAudio(filePath.string());
+        } else if (ext == ".gif") {
+            auto bytesRes = file::readBinary(asp::fs::Path(filePath.string()));
+            if (bytesRes.isOk()) {
+                auto buf = bytesRes.unwrap();
+                int* delays = nullptr;
+                int w = 0, h = 0, frames = 0, comp = 0;
+                uint8_t* data = stbi_load_gif_from_memory(buf.data(), static_cast<int>(buf.size()), &delays, &w, &h, &frames, &comp, 4);
+                if (data && frames > 0) {
+                    size_t fBytes = static_cast<size_t>(w) * h * 4;
+                    for (int i = 0; i < frames; ++i) {
+                        auto* tex = new CCTexture2D();
+                        if (tex->initWithData(data + i * fBytes, kCCTexture2DPixelFormat_RGBA8888, w, h, CCSize(w, h))) m_textures.push_back(tex);
+                        else tex->release();
+                    }
+                }
+                if (data) stbi_image_free(data);
+                if (delays) free(delays);
+            }
+            if (m_textures.empty()) return false;
+            m_sprite = CCSprite::createWithTexture(m_textures[0]);
+        } else {
+            int w = 0, h = 0, comp = 0;
+            if (uint8_t* px = stbi_load(filePath.string().c_str(), &w, &h, &comp, 4)) {
+                auto* tex = new CCTexture2D();
+                if (tex->initWithData(px, kCCTexture2DPixelFormat_RGBA8888, w, h, CCSize(w, h))) m_textures.push_back(tex);
+                else tex->release();
+                stbi_image_free(px);
+            }
+            if (m_textures.empty()) return false;
+            m_sprite = CCSprite::createWithTexture(m_textures[0]);
+        }
+
+        if (!m_sprite) return false;
+        auto win = CCDirector::sharedDirector()->getWinSize();
+        float sx = win.width / std::max(1.f, m_sprite->getContentWidth());
+        float sy = win.height / std::max(1.f, m_sprite->getContentHeight());
+rm -f "$HOME/CustomLevelBG/src/main.cpp"
+cat << 'EOF' > "$HOME/CustomLevelBG/src/main.cpp"
+#include <Geode/Geode.hpp>
+#include <Geode/binding/PlayLayer.hpp>
+#include <Geode/binding/PauseLayer.hpp>
+#include <Geode/binding/GameObject.hpp>
+#include <Geode/binding/FMODAudioEngine.hpp>
+#include <Geode/binding/ButtonSprite.hpp>
+#include <Geode/binding/CCMenuItemToggler.hpp>
+#include <Geode/modify/PlayLayer.hpp>
+#include <Geode/modify/PauseLayer.hpp>
+#include <Geode/ui/Popup.hpp>
+#include <Geode/ui/TextInput.hpp>
+#include <Geode/utils/file.hpp>
+#include <Geode/utils/async.hpp>
+#include <media/NdkMediaExtractor.h>
+#include <media/NdkMediaCodec.h>
+#include <media/NdkMediaFormat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <filesystem>
+#include <algorithm>
+#include <vector>
+#include <cmath>
+
+#define STB_IMAGE_IMPLEMENTATION
+#include "stb_image.h"
+
+using namespace geode::prelude;
+namespace fs = std::filesystem;
+
+class CustomBGNode : public CCNode {
+protected:
+    CCSprite* m_sprite = nullptr;
+    CCTexture2D* m_liveTex = nullptr;
+    std::vector<CCTexture2D*> m_textures;
+    float m_timer = 0.f;
+    size_t m_idx = 0;
+
+    bool m_isVideoStream = false;
+    int m_fd = -1;
+    AMediaExtractor* m_ex = nullptr;
+    AMediaCodec* m_codec = nullptr;
+    AMediaFormat* m_fmt = nullptr;
+    int m_vidW = 0, m_vidH = 0, m_stride = 0, m_sliceH = 0, m_colorFmt = 0, m_rotDeg = 0;
+    int64_t m_lastPtsUs = -1;
+    std::vector<uint8_t> m_rgbaBuf;
+
+    FMOD::Sound* m_sound = nullptr;
+    FMOD::Channel* m_channel = nullptr;
+
+public:
+    ~CustomBGNode() override {
+        stopAudio();
+        for (auto* t : m_textures) if (t) t->release();
+        if (m_liveTex) m_liveTex->release();
+        if (m_codec) { AMediaCodec_stop(m_codec); AMediaCodec_delete(m_codec); }
+        if (m_fmt) AMediaFormat_delete(m_fmt);
+        if (m_ex) AMediaExtractor_delete(m_ex);
+        if (m_fd >= 0) close(m_fd);
+    }
+
+    void setAudioPaused(bool paused) {
+        if (m_channel) m_channel->setPaused(paused);
+    }
+
+    void stopAudio() {
+        if (m_channel) { m_channel->stop(); m_channel = nullptr; }
+        if (m_sound) { m_sound->release(); m_sound = nullptr; }
+    }
+
+    void startOrRestartAudio(const std::string& pathStr) {
+        if (m_channel) { m_channel->stop(); m_channel = nullptr; }
+        auto* engine = FMODAudioEngine::sharedEngine();
+        if (!engine || !engine->m_system || pathStr.empty()) return;
+
+        if (!m_sound) {
+            if (engine->m_system->createStream(pathStr.c_str(), FMOD_LOOP_NORMAL | FMOD_2D, nullptr, &m_sound) != FMOD_OK) {
+                m_sound = nullptr;
+                return;
+            }
+        }
+        if (m_sound) {
+            engine->m_system->playSound(m_sound, nullptr, false, &m_channel);
+            if (m_channel) {
+                m_channel->setPosition(0, FMOD_TIMEUNIT_MS);
+                m_channel->setVolume(1.0f);
+                if (auto* pl = PlayLayer::get(); pl && pl->m_isPaused) m_channel->setPaused(true);
+            }
+        }
+    }
+
+    void restartMedia() {
+        m_timer = 0.f;
+        m_idx = 0;
+        m_lastPtsUs = -1;
+        if (m_isVideoStream && m_ex && m_codec) {
+            AMediaExtractor_seekTo(m_ex, 0, AMEDIAEXTRACTOR_SEEK_CLOSEST_SYNC);
+            AMediaCodec_flush(m_codec);
+            stepNextVideoFrame(-1);
+        } else if (!m_textures.empty() && m_sprite) {
+            auto* tex = m_textures[0];
+            m_sprite->setTexture(tex);
+            m_sprite->setTextureRect({0.f, 0.f, tex->getContentSize().width, tex->getContentSize().height});
+        }
+        if (m_sound) {
+            if (m_channel) { m_channel->stop(); m_channel = nullptr; }
+            if (auto* engine = FMODAudioEngine::sharedEngine(); engine && engine->m_system) {
+                engine->m_system->playSound(m_sound, nullptr, false, &m_channel);
+                if (m_channel) {
+                    m_channel->setPosition(0, FMOD_TIMEUNIT_MS);
+                    if (auto* pl = PlayLayer::get(); pl && pl->m_isPaused) m_channel->setPaused(true);
+                }
+            }
+        }
+    }
+
+    static CustomBGNode* create(const std::string& pathStr) {
+        auto ret = new CustomBGNode();
+        if (ret && ret->initWithFile(fs::path(pathStr))) {
+            ret->autorelease();
+            return ret;
+        }
+        CC_SAFE_DELETE(ret);
+        return nullptr;
+    }
+    bool openVideoStream(const fs::path& vidPath) {
+        m_fd = open(vidPath.string().c_str(), O_RDONLY);
+        if (m_fd < 0) return false;
+        auto size = lseek(m_fd, 0, SEEK_END);
+        lseek(m_fd, 0, SEEK_SET);
+
+        m_ex = AMediaExtractor_new();
+        if (AMediaExtractor_setDataSourceFd(m_ex, m_fd, 0, size) != AMEDIA_OK) return false;
+
+        int numTracks = AMediaExtractor_getTrackCount(m_ex);
+        const char* mime = nullptr;
+        int trackIdx = -1;
+        for (int i = 0; i < numTracks; ++i) {
+            AMediaFormat* f = AMediaExtractor_getTrackFormat(m_ex, i);
+            const char* m = nullptr;
+            if (AMediaFormat_getString(f, AMEDIAFORMAT_KEY_MIME, &m) && strncmp(m, "video/", 6) == 0) {
+                m_fmt = f; mime = m; trackIdx = i; break;
+            }
+            AMediaFormat_delete(f);
+        }
+        if (trackIdx < 0 || !m_fmt) return false;
+
+        int32_t rotDeg = 0;
+        AMediaFormat_getInt32(m_fmt, "rotation-degrees", &rotDeg);
+        m_rotDeg = rotDeg;
+
+        AMediaExtractor_selectTrack(m_ex, trackIdx);
+        m_codec = AMediaCodec_createDecoderByType(mime);
+        AMediaFormat_setInt32(m_fmt, AMEDIAFORMAT_KEY_COLOR_FORMAT, 21);
+        AMediaCodec_configure(m_codec, m_fmt, nullptr, nullptr, 0);
+        AMediaCodec_start(m_codec);
+        m_isVideoStream = true;
+        return stepNextVideoFrame(-1);
+    }
+
+    bool stepNextVideoFrame(int64_t targetPtsUs = -1) {
+        if (!m_codec || !m_ex) return false;
+        const int targetW = 320;
+
+        for (int attempt = 0; attempt < 60; ++attempt) {
+            ssize_t inIdx = AMediaCodec_dequeueInputBuffer(m_codec, 1000);
+            if (inIdx >= 0) {
+                size_t bSize = 0;
+                uint8_t* buf = AMediaCodec_getInputBuffer(m_codec, inIdx, &bSize);
+                ssize_t sSize = AMediaExtractor_readSampleData(m_ex, buf, bSize);
+                if (sSize < 0) {
+                    AMediaExtractor_seekTo(m_ex, 0, AMEDIAEXTRACTOR_SEEK_CLOSEST_SYNC);
+                    AMediaCodec_flush(m_codec);
+                    AMediaCodec_queueInputBuffer(m_codec, inIdx, 0, 0, 0, 0);
+                } else {
+                    AMediaCodec_queueInputBuffer(m_codec, inIdx, 0, sSize, AMediaExtractor_getSampleTime(m_ex), 0);
+                    AMediaExtractor_advance(m_ex);
+                }
+            }
+
+            AMediaCodecBufferInfo info;
+            ssize_t outIdx = AMediaCodec_dequeueOutputBuffer(m_codec, &info, 2000);
+            if (outIdx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
+                auto* ofmt = AMediaCodec_getOutputFormat(m_codec);
+                AMediaFormat_getInt32(ofmt, AMEDIAFORMAT_KEY_WIDTH, &m_vidW);
+                AMediaFormat_getInt32(ofmt, AMEDIAFORMAT_KEY_HEIGHT, &m_vidH);
+                int32_t cLeft = 0, cTop = 0, cRight = 0, cBottom = 0;
+                if (AMediaFormat_getInt32(ofmt, "crop-left", &cLeft) && AMediaFormat_getInt32(ofmt, "crop-right", &cRight)) m_vidW = cRight - cLeft + 1;
+                if (AMediaFormat_getInt32(ofmt, "crop-top", &cTop) && AMediaFormat_getInt32(ofmt, "crop-bottom", &cBottom)) m_vidH = cBottom - cTop + 1;
+                if (!AMediaFormat_getInt32(ofmt, AMEDIAFORMAT_KEY_STRIDE, &m_stride) || m_stride < m_vidW) m_stride = m_vidW;
+                if (!AMediaFormat_getInt32(ofmt, "slice-height", &m_sliceH) || m_sliceH < m_vidH) m_sliceH = m_vidH;
+                AMediaFormat_getInt32(ofmt, AMEDIAFORMAT_KEY_COLOR_FORMAT, &m_colorFmt);
+                AMediaFormat_delete(ofmt);
+            } else if (outIdx >= 0) {
+                bool gotFrame = false;
+                bool behindAudio = (targetPtsUs >= 0 && info.presentationTimeUs + 35000 < targetPtsUs);
+                if (info.size > 0 && m_vidW > 0 && m_vidH > 0 && !behindAudio) {
+                    m_lastPtsUs = info.presentationTimeUs;
+                    size_t outSize = 0;
+                    uint8_t* data = AMediaCodec_getOutputBuffer(m_codec, outIdx, &outSize);
+                    if (data) {
+                        bool swapWH = (m_rotDeg == 90 || m_rotDeg == 270);
+                        int dispW = swapWH ? m_vidH : m_vidW;
+                        int dispH = swapWH ? m_vidW : m_vidH;
+                        int targetH = std::max(1, (dispH * targetW) / std::max(1, dispW));
+                        m_rgbaBuf.resize(targetW * targetH * 4);
+
+                        const uint8_t* yPlane = data + info.offset;
+                        const uint8_t* uvPlane = yPlane + (m_stride * m_sliceH);
+                        bool isPlanar = (m_colorFmt == 19 || m_colorFmt == 2135033992);
+                        const uint8_t* uPlane = uvPlane;
+                        const uint8_t* vPlane = uvPlane + ((m_stride / 2) * (m_sliceH / 2));
+
+                        for (int gy = 0; gy < targetH; ++gy) {
+                            for (int gx = 0; gx < targetW; ++gx) {
+                                int dx = (gx * dispW) / targetW;
+                                int dy = (gy * dispH) / targetH;
+                                int sx = dx, sy = dy;
+                                if (m_rotDeg == 90)       { sx = dy; sy = m_vidH - 1 - dx; }
+                                else if (m_rotDeg == 270) { sx = m_vidW - 1 - dy; sy = dx; }
+                                else if (m_rotDeg == 180) { sx = m_vidW - 1 - dx; sy = m_vidH - 1 - dy; }
+                                sx = std::clamp(sx, 0, m_vidW - 1);
+                                sy = std::clamp(sy, 0, m_vidH - 1);
+
                                 int Y = yPlane[sy * m_stride + sx];
                                 int U = 128, V = 128;
                                 if (isPlanar) {
@@ -299,6 +622,11 @@ public:
 
     void update(float dt) override {
         if (!m_sprite) return;
+        auto* pl = PlayLayer::get();
+        bool paused = (pl && pl->m_isPaused);
+        setAudioPaused(paused);
+        if (paused) return;
+
         auto win = CCDirector::sharedDirector()->getWinSize();
         float sx = win.width / std::max(1.f, m_sprite->getContentWidth());
         float sy = win.height / std::max(1.f, m_sprite->getContentHeight());
@@ -319,9 +647,7 @@ public:
                     AMediaCodec_flush(m_codec);
                     m_lastPtsUs = -1;
                 }
-                if (audioUs >= m_lastPtsUs) {
-                    stepNextVideoFrame(audioUs);
-                }
+                if (audioUs >= m_lastPtsUs) stepNextVideoFrame(audioUs);
             } else if (m_timer >= frameDur) {
                 m_timer = std::fmod(m_timer, frameDur);
                 stepNextVideoFrame(-1);
@@ -339,6 +665,16 @@ public:
         }
     }
 };
+static void hideBackgroundDecorObjects(PlayLayer* pl, bool hide) {
+    if (!pl || !pl->m_objects) return;
+    for (auto* obj : CCArrayExt<GameObject*>(pl->m_objects)) {
+        if (!obj) continue;
+        if (static_cast<int>(obj->m_zLayer) < 5) {
+            obj->setVisible(!hide);
+        }
+    }
+}
+
 static void applyCustomBGToPlayLayer(PlayLayer* pl) {
     if (!pl) return;
     bool en = Mod::get()->getSettingValue<bool>("enabled");
@@ -352,6 +688,7 @@ static void applyCustomBGToPlayLayer(PlayLayer* pl) {
     if (pl->m_groundLayer) pl->m_groundLayer->setVisible(!(en && hideGround));
     if (pl->m_groundLayer2) pl->m_groundLayer2->setVisible(!(en && hideGround));
     if (pl->m_middleground) pl->m_middleground->setVisible(!(en && hideGround));
+    hideBackgroundDecorObjects(pl, en && hideGround);
 
     for (auto* child : CCArrayExt<CCNode*>(pl->getChildren())) {
         if (!child || child == pl->m_objectLayer || child == pl->m_uiLayer) continue;
@@ -419,7 +756,7 @@ protected:
         };
 
         addTog("ENABLE BG", "enabled", 55.f, menu_selector(CustomBGPopup::onTogEn));
-        addTog("HIDE GROUND & FX", "hide-ground", 205.f, menu_selector(CustomBGPopup::onTogGround));
+        addTog("HIDE BG ART & FX", "hide-ground", 205.f, menu_selector(CustomBGPopup::onTogGround));
 
         auto b1 = CCMenuItemSpriteExtra::create(ButtonSprite::create("PICK IMAGE / GIF / MP4", "goldFont.fnt", "GJ_button_01.png", 0.72f), this, menu_selector(CustomBGPopup::onPick));
         b1->setPosition({win.width / 2.f, 92.f});
@@ -500,6 +837,12 @@ class $modify(BGPlayLayer, PlayLayer) {
         applyCustomBGToPlayLayer(this);
         return true;
     }
+    void pauseGame(bool p0) {
+        PlayLayer::pauseGame(p0);
+        if (auto* bgNode = typeinfo_cast<CustomBGNode*>(this->getChildByID("custom-level-bg-node"))) {
+            bgNode->setAudioPaused(true);
+        }
+    }
     void resetLevel() {
         PlayLayer::resetLevel();
         if (auto* bgNode = typeinfo_cast<CustomBGNode*>(this->getChildByID("custom-level-bg-node"))) {
@@ -514,6 +857,7 @@ class $modify(BGPlayLayer, PlayLayer) {
             if (m_groundLayer) m_groundLayer->setVisible(false);
             if (m_groundLayer2) m_groundLayer2->setVisible(false);
             if (m_middleground) m_middleground->setVisible(false);
+            hideBackgroundDecorObjects(this, true);
         }
     }
 };
@@ -527,6 +871,14 @@ class $modify(BGPauseLayer, PauseLayer) {
         auto menu = CCMenu::createWithItem(btn);
         menu->setPosition({45.f, 45.f});
         this->addChild(menu, 20);
+    }
+    void onResume(CCObject* sender) {
+        if (auto* pl = PlayLayer::get()) {
+            if (auto* bgNode = typeinfo_cast<CustomBGNode*>(pl->getChildByID("custom-level-bg-node"))) {
+                bgNode->setAudioPaused(false);
+            }
+        }
+        PauseLayer::onResume(sender);
     }
     void onOpenBG(CCObject*) {
         if (auto pop = CustomBGPopup::create()) pop->show();
