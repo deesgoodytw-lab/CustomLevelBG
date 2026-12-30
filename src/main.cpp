@@ -1,3 +1,5 @@
+#define STB_IMAGE_IMPLEMENTATION
+#include "stb_image.h"
 #include <Geode/Geode.hpp>
 #include <Geode/binding/PlayLayer.hpp>
 #include <Geode/binding/PauseLayer.hpp>
@@ -21,8 +23,6 @@
 #include <vector>
 #include <cmath>
 
-#define STB_IMAGE_IMPLEMENTATION
-#include "stb_image.h"
 
 using namespace geode::prelude;
 namespace fs = std::filesystem;
@@ -331,8 +331,6 @@ cat << 'EOF' > "$HOME/CustomLevelBG/src/main.cpp"
 #include <vector>
 #include <cmath>
 
-#define STB_IMAGE_IMPLEMENTATION
-#include "stb_image.h"
 
 using namespace geode::prelude;
 namespace fs = std::filesystem;
